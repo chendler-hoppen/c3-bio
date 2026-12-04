@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>C3 BIO · Maquete 3D interativa</title>
+  <meta name="description" content="Maquete 3D interativa da planta C3 BIO: produção de propilenoglicol a partir de glicerol residual do biodiesel.">
+  <meta name="theme-color" content="#F4F5F7">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+
+  <!-- three.js via importmap (jsDelivr) -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+
+  <!-- Tela de carregamento -->
+  <div id="loader" role="status" aria-live="polite">
+    <div class="loader-inner">
+      <svg class="ring" viewBox="0 0 48 48" aria-hidden="true">
+        <circle class="ring-track" cx="24" cy="24" r="20"></circle>
+        <circle class="ring-prog" id="ringProg" cx="24" cy="24" r="20"></circle>
+      </svg>
+      <div class="loader-title">C3 BIO</div>
+      <div class="loader-sub" id="loaderSub">Carregando maquete</div>
+    </div>
+  </div>
+
+  <!-- Cena 3D -->
+  <canvas id="scene" aria-label="Maquete 3D da planta C3 BIO" tabindex="-1"></canvas>
+
+  <!-- Dica de interação em tooltip -->
+  <div id="tooltip" class="tooltip" role="presentation" aria-hidden="true"></div>
+
+  <!-- Cabeçalho -->
+  <header id="brand" class="glass ui ui-brand">
+    <div class="brand-row">
+      <span class="wordmark">C3 BIO</span>
+      <span class="brand-sep" aria-hidden="true"></span>
+      <span class="brand-sub">Maquete 3D interativa</span>
+    </div>
+    <p class="brand-title" id="brandTitle"></p>
+  </header>
+
+  <!-- Botão Sobre -->
+  <button id="aboutBtn" class="glass ui ui-about pill-btn" type="button" aria-haspopup="dialog" aria-label="Sobre o projeto">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>
+    <span>Sobre</span>
+  </button>
+
+  <!-- Navegador de setores -->
+  <nav id="nav" class="glass ui ui-nav" aria-label="Setores da planta">
+    <div class="nav-list" id="navList">
+      <div class="nav-indicator no-anim" id="navIndicator" aria-hidden="true"></div>
+    </div>
+  </nav>
+
+  <!-- Painel de informações -->
+  <aside id="info" class="glass info" aria-live="polite" aria-hidden="true">
+    <div class="stagger info-label" style="--i:0"><span class="info-dot"></span><span id="infoLabel">SETOR 01</span></div>
+    <h2 class="stagger info-title" style="--i:1" id="infoTitle"></h2>
+    <p class="stagger info-summary" style="--i:2" id="infoSummary"></p>
+    <dl class="stagger facts" style="--i:3" id="infoFacts"></dl>
+    <div class="stagger occupancy" style="--i:4">
+      <div class="occ-head">
+        <span class="label">Ocupação do terreno</span>
+        <span class="occ-val" id="occVal">0%</span>
+      </div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="occBar"><i id="occFill"></i></div>
+    </div>
+  </aside>
+
+  <!-- Cards explicativos -->
+  <section id="cards" class="cards" aria-live="polite" aria-hidden="true">
+    <article class="card glass">
+      <div class="card-body" id="cardBody">
+        <div class="card-head"><span class="card-dot"></span><h3 class="card-title" id="cardTitle"></h3></div>
+        <p class="card-text" id="cardText"></p>
+      </div>
+      <div class="card-foot">
+        <button class="icon-btn small" id="cardPrev" type="button" aria-label="Card anterior">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>
+        </button>
+        <div class="pager" id="cardPager" role="group" aria-label="Cards do setor"></div>
+        <button class="icon-btn small" id="cardNext" type="button" aria-label="Próximo card">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+    </article>
+  </section>
+
+  <!-- Controles -->
+  <div id="controls" class="glass ui ui-controls" role="toolbar" aria-label="Controles da maquete">
+    <button class="icon-btn" id="btnHome" type="button" aria-label="Visão geral" title="Visão geral (Esc)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 10.8 12 3.5l8.5 7.3V19a1.5 1.5 0 0 1-1.5 1.5h-3.8v-5.7H8.8v5.7H5A1.5 1.5 0 0 1 3.5 19z"/></svg>
+    </button>
+    <button class="icon-btn" id="btnRotate" type="button" aria-label="Alternar auto-rotação" aria-pressed="true" title="Auto-rotação">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.8 4v4.2h-4.2"/></svg>
+    </button>
+    <button class="icon-btn" id="btnFlow" type="button" aria-label="Alternar fluxo do processo" aria-pressed="false" title="Fluxo do processo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.5" cy="6.5" r="2"/><circle cx="18.5" cy="17.5" r="2"/><path d="M7.5 6.5h5.8a3.2 3.2 0 0 1 0 6.4h-2.6a3.2 3.2 0 0 0 0 6.4"/><path d="M13.5 19.3h3"/></svg>
+    </button>
+    <button class="icon-btn" id="btnFull" type="button" aria-label="Tela cheia" title="Tela cheia">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+    </button>
+  </div>
+
+  <p id="hint" class="hint ui">Arraste para girar · Scroll para zoom · Clique em um setor</p>
+
+  <!-- Modal Sobre -->
+  <div id="modal" class="modal" aria-hidden="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-card glass" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+      <button class="icon-btn small modal-close" id="modalClose" type="button" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>
+      </button>
+      <div class="label">Sobre o projeto</div>
+      <h2 id="modalTitle" class="modal-title"></h2>
+      <dl class="meta" id="modalMeta"></dl>
+      <div class="label table-label">Quadro de áreas</div>
+      <div class="table-wrap">
+        <table class="areas" id="areaTable">
+          <thead><tr><th scope="col">Setor</th><th scope="col" class="num">Área</th><th scope="col" class="num">%</th></tr></thead>
+          <tbody></tbody>
+          <tfoot></tfoot>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+  <noscript><p style="position:fixed;inset:0;display:grid;place-items:center;font-family:sans-serif">Ative o JavaScript para ver a maquete 3D.</p></noscript>
+</body>
+</html>
