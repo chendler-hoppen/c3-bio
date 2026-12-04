@@ -115,6 +115,8 @@ const WALK_H = 0.15;
 const Y0 = PAD_H;                                    // base dos adereços sobre o pad
 const DEFAULT_ACCENT = '#8a93a6';
 const FLOW_COLOR = 0x2f80ff;
+const FLOW_H2_COLOR = 0x35b8e6;                      // adutora de H₂ -> reator (ciano)
+const FLOW_H2 = ['h2', 'processos'];
 
 let renderer, scene, camera, controls, sun;
 const canvas = $('#scene');
@@ -220,7 +222,6 @@ function uiAccent(hex) {
  * e acumula geometrias transformadas por material, mesclando tudo em poucos meshes (draw calls baixos).
  */
 function createKit(S) {
-  const buckets = new Map();       // uuid do material -> { mat, geos }
   const cache = new Map();
   const tmpM = new THREE.Matrix4();
   const tmpQ = new THREE.Quaternion();
@@ -239,35 +240,51 @@ function createKit(S) {
     return material;
   }
 
-  /** Adiciona uma geometria compartilhada, com posição/rotação/escala, ao balde do material. */
-  function add(geo, material, x = 0, y = 0, z = 0, o = {}) {
-    tmpE.set(o.rx || 0, o.ry || 0, o.rz || 0);
-    tmpQ.setFromEuler(tmpE);
-    tmpP.set(x, y, z);
-    tmpS.set(o.sx ?? 1, o.sy ?? 1, o.sz ?? 1);
-    tmpM.compose(tmpP, tmpQ, tmpS);
-    const g = geo.clone();
-    g.applyMatrix4(tmpM);
-    let b = buckets.get(material.uuid);
-    if (!b) { b = { mat: material, geos: [] }; buckets.set(material.uuid, b); }
-    b.geos.push(g);
-  }
+  /**
+   * Balde de geometrias: acumula geometrias transformadas por material e mescla tudo em poucos meshes.
+   * O balde padrão do kit alimenta o grupo estático do setor; `kit.bucket()` cria baldes independentes
+   * (usados nas partes que se movem: cobertura, fachada e interior do prédio).
+   */
+  function makeBucket() {
+    const buckets = new Map();       // uuid do material -> { mat, geos }
 
-  /** Mescla cada balde em um Mesh e o adiciona ao grupo do setor. */
-  function finalize(group) {
-    for (const b of buckets.values()) {
-      const merged = mergeGeometries(b.geos, false);
-      b.geos.forEach(g => g.dispose());
-      if (!merged) continue;
-      const mesh = new THREE.Mesh(merged, b.mat);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.userData.sector = S.id;
-      group.add(mesh);
-      S.pick.push(mesh);
+    /** Adiciona uma geometria compartilhada, com posição/rotação/escala, ao balde do material. */
+    function add(geo, material, x = 0, y = 0, z = 0, o = {}) {
+      tmpE.set(o.rx || 0, o.ry || 0, o.rz || 0);
+      tmpQ.setFromEuler(tmpE);
+      tmpP.set(x, y, z);
+      tmpS.set(o.sx ?? 1, o.sy ?? 1, o.sz ?? 1);
+      tmpM.compose(tmpP, tmpQ, tmpS);
+      const g = geo.clone();
+      g.applyMatrix4(tmpM);
+      let b = buckets.get(material.uuid);
+      if (!b) { b = { mat: material, geos: [] }; buckets.set(material.uuid, b); }
+      b.geos.push(g);
     }
-    buckets.clear();
+
+    /** Mescla cada balde em um Mesh e o adiciona ao grupo. Retorna os meshes criados. */
+    function finalize(group, { pick = true, cast = true, receive = true } = {}) {
+      const out = [];
+      for (const b of buckets.values()) {
+        const merged = mergeGeometries(b.geos, false);
+        b.geos.forEach(g => g.dispose());
+        if (!merged) continue;
+        const mesh = new THREE.Mesh(merged, b.mat);
+        mesh.castShadow = cast;
+        mesh.receiveShadow = receive;
+        mesh.userData.sector = S.id;
+        group.add(mesh);
+        if (pick) S.pick.push(mesh);
+        out.push(mesh);
+      }
+      buckets.clear();
+      return out;
+    }
+    return { add, finalize };
   }
+  const main = makeBucket();
+  const add = main.add;
+  const finalize = main.finalize;
 
   // Paleta comum (branco em repouso; cores no estado selecionado)
   const m = {
@@ -279,7 +296,7 @@ function createKit(S) {
     water: mat('water', '#DFE7EC', 0.95, { dl: 0.02, sat: 1.2 }),
   };
 
-  return { mat, add, finalize, m };
+  return { mat, add, finalize, bucket: makeBucket, m };
 }
 
 /* =============================================================
@@ -413,40 +430,557 @@ function addTruckStatic(kit, mats, x, y, z, ry = 0, tanker = false) {
   }
 }
 
+/* ---------- Logo C3 BIO (decalques) ---------- */
+let LOGO = null;                                     // { tex, ar } — ar = altura / largura
+
+function loadLogo() {
+  return new Promise(resolve => {
+    new THREE.TextureLoader().load('logo.png', tex => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      tex.needsUpdate = true;
+      LOGO = { tex, ar: tex.image.height / tex.image.width };
+      resolve(LOGO);
+    }, undefined, () => resolve(null));              // sem logo.png a maquete segue sem decalques
+  });
+}
+
+/** Material de decalque: cores reais da marca (leve emissivo), translúcido apenas no "ghost". */
+function logoMaterial() {
+  return new THREE.MeshStandardMaterial({
+    map: LOGO.tex, transparent: true, alphaTest: 0.06, roughness: 0.9, metalness: 0,
+    emissive: 0xffffff, emissiveMap: LOGO.tex, emissiveIntensity: 0.16,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  });
+}
+const logoPlane = w => cached(`lp${w}`, () => new THREE.PlaneGeometry(w, w * LOGO.ar));
+
+/** Decalque curvo para a lateral de um tanque (eixo ao longo de Z). side = +1 (leste) | -1 (oeste). */
+function tankLogoGeometry(side, W, H, R) {
+  const nu = 6, nv = 14, span = H / R;
+  const pos = [], uv = [], idx = [];
+  for (let j = 0; j <= nv; j++) {
+    const v = j / nv, psi = (v - 0.5) * span;
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu;
+      pos.push(side * R * Math.cos(psi), R * Math.sin(psi), -side * (u - 0.5) * W);
+      uv.push(u, v);
+    }
+  }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    const a = j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+    idx.push(a, b, c, b, d, c);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * Logos nas duas laterais do semirreboque (frente do caminhão em +z).
+ * Lado leste (+x): a logo lê da cabine para a traseira; lado oeste: ao contrário — nunca espelhada.
+ */
+function truckLogoMeshes(tanker, mat) {
+  const out = [];
+  if (!LOGO) return out;
+  const yc = 0.85 + 0.175 + (tanker ? 1.5 : 1.4);
+  const zc = tanker ? -1.5 : -1.4;
+  for (const side of [1, -1]) {
+    let mesh;
+    if (tanker) {
+      const W = 2.2;
+      mesh = new THREE.Mesh(cached(`tl${side}`, () => tankLogoGeometry(side, W, W * LOGO.ar, 1.3 + 0.045)), mat);
+      mesh.position.set(0, yc, zc);
+    } else {
+      mesh = new THREE.Mesh(logoPlane(2.4), mat);
+      mesh.position.set(side * (1.25 + 0.015), yc, zc);
+      mesh.rotation.y = side * HALF_PI;
+    }
+    mesh.renderOrder = 3;
+    out.push(mesh);
+  }
+  return out;
+}
+/** Logos em um caminhão estático (grupo transformado, anexado ao grupo do setor). */
+function addTruckLogos(S, x, y, z, ry, tanker) {
+  if (!LOGO) return;
+  const mt = logoMaterial();
+  (S.logoMats = S.logoMats || []).push(mt);
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.rotation.y = ry;
+  truckLogoMeshes(tanker, mt).forEach(m => g.add(m));
+  S.group.add(g);
+}
+
+/** Carro "clay": corpo arredondado + cabine. Comprimento ao longo de X local; `ry` gira em torno de Y. */
+function addCar(kit, body, cabin, x, y, z, ry = 0, len = 4.1, wid = 1.8, hgt = 0.75) {
+  const k = len / 4.1, lx = -0.2 * k;
+  kit.add(G.rbox(len, hgt, wid, 0.3), body, x, y, z, { ry });
+  kit.add(G.rbox(2.1 * k, 0.72, wid - 0.2, 0.25), cabin, x + lx * Math.cos(ry), y + hgt / 2 + 0.3, z - lx * Math.sin(ry), { ry });
+}
+
 /* ---------- 3.1 Prédio (administração e laboratórios) ---------- */
+const ADM_C = { H: 4.2, ROOF_T: 0.4, LIFT: 24, CUT_H: 2.6, FLOOR: 0.1, DOOR_W: 0.9 };
+/** Portas internas entre ambientes vizinhos (a entrada externa fica na recepção, fachada oeste). */
+const ADM_DOORS = new Set([
+  'recepcao|eng02', 'eng02|refeitorio', 'circ|eng02', 'circ|vestiario', 'ambulatorio|circ', 'amostras|circ',
+  'amostras|recepcao', 'amostras|corredor', 'corredor|recepcao', 'recepcao|reunioes', 'corredor|eng01',
+  'amostras|lab', 'refeitorio|vestiario',
+].map(k => k.split('|').sort().join('|')));
+const near = (a, b) => Math.abs(a - b) < 1e-4;
+
+/** Subtrai intervalos [c0,c1] de [a0,a1]; devolve os trechos restantes. */
+function subtractIv(a0, a1, cuts) {
+  const out = [];
+  let cur = a0;
+  const cs = cuts.filter(c => c[1] > a0 && c[0] < a1).sort((p, q) => p[0] - q[0]);
+  for (const [c0, c1] of cs) {
+    if (c0 > cur + 1e-6) out.push([cur, Math.min(c0, a1)]);
+    cur = Math.max(cur, c1);
+  }
+  if (cur < a1 - 1e-6) out.push([cur, a1]);
+  return out;
+}
+
+/**
+ * Paredes de um conjunto de retângulos justapostos (dados em metros).
+ * shared: trechos entre dois retângulos · outer: trechos externos · touch[i] = [n,s,w,e] lados totalmente encostados.
+ * ax 'h' = parede de z constante (corre em x); 'v' = x constante (corre em z). dir = normal externa (-1 | +1).
+ */
+function planSegments(rects) {
+  const sides = rects.map(r => [
+    { ax: 'h', c: r.z, a0: r.x, a1: r.x + r.w, dir: -1 },
+    { ax: 'h', c: r.z + r.d, a0: r.x, a1: r.x + r.w, dir: 1 },
+    { ax: 'v', c: r.x, a0: r.z, a1: r.z + r.d, dir: -1 },
+    { ax: 'v', c: r.x + r.w, a0: r.z, a1: r.z + r.d, dir: 1 },
+  ]);
+  const cuts = sides.map(ss => ss.map(() => []));
+  const shared = [];
+  for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+    sides[i].forEach((si, ki) => sides[j].forEach((sj, kj) => {
+      if (si.ax !== sj.ax || si.dir === sj.dir || !near(si.c, sj.c)) return;
+      const lo = Math.max(si.a0, sj.a0), hi = Math.min(si.a1, sj.a1);
+      if (hi - lo < 0.05) return;
+      shared.push({ ax: si.ax, c: si.c, lo, hi, a: i, b: j });
+      cuts[i][ki].push([lo, hi]);
+      cuts[j][kj].push([lo, hi]);
+    }));
+  }
+  const outer = [];
+  sides.forEach((ss, i) => ss.forEach((sd, k) => {
+    for (const [lo, hi] of subtractIv(sd.a0, sd.a1, cuts[i][k])) outer.push({ ax: sd.ax, c: sd.c, dir: sd.dir, lo, hi, room: i });
+  }));
+  const touch = sides.map((ss, i) => ss.map((sd, k) => subtractIv(sd.a0, sd.a1, cuts[i][k]).length === 0));
+  return { shared, outer, touch };
+}
+/** Une trechos externos colineares (mesma linha e mesma normal). */
+function mergeSegs(segs) {
+  const groups = new Map();
+  for (const s of segs) {
+    const k = `${s.ax}|${s.c}|${s.dir}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    g.sort((p, q) => p.lo - q.lo);
+    let cur = Object.assign({}, g[0]);
+    for (let i = 1; i < g.length; i++) {
+      if (g[i].lo <= cur.hi + 1e-4) cur.hi = Math.max(cur.hi, g[i].hi);
+      else { out.push(cur); cur = Object.assign({}, g[i]); }
+    }
+    out.push(cur);
+  }
+  return out;
+}
+/** Cor de acento escura (capas das paredes cortadas e guias tracejadas), derivada da cor do setor. */
+function darkAccent(color, l = 0.3) {
+  const c = color.clone();
+  c.getHSL(_hsl, THREE.SRGBColorSpace);
+  c.setHSL(_hsl.h, clamp(_hsl.s * 0.62, 0, 1), l, THREE.SRGBColorSpace);
+  return '#' + c.getHexString();
+}
+
 function buildBuilding(kit, S) {
   const { add, m } = kit;
+  const d = S.data;
   const R = S.local[0];
   addPad(kit, R, m.pad);
 
-  const A = { x: -4.5, z: -1.5, w: 13, d: 7.5, h: 5 };
-  const B = { x: 6, z: 1.2, w: 8, d: 6, h: 3.2 };
-  for (const v of [A, B]) {
-    add(G.box(v.w, v.h, v.d), m.main, v.x, Y0 + v.h / 2, v.z);
-    add(G.box(v.w + 0.4, 0.22, v.d + 0.4), m.light, v.x, Y0 + v.h + 0.11, v.z);
+  const hx = d.rect.w / 2, hz = d.rect.d / 2;
+  const ctx = {
+    X: x => x - hx, Z: z => z - hz,           // dados (0..w, 0..d) -> local do setor
+    fp: d.footprint, rooms: d.rooms,
+    plan: planSegments(d.footprint),
+    cap: darkAccent(S.color),
+  };
+  ctx.outline = mergeSegs(ctx.plan.outer);
+  const rec = d.rooms.find(r => r.id === 'recepcao');
+  ctx.door = { x: Math.min(...d.footprint.map(b => b.x)), z: rec.z + rec.d / 2, w: 1.7 };
+  ctx.logoZ = ctx.door.z + 4.4;
+
+  // Estáticos: floreiras na calçada sul e carros junto à entrada (fachada oeste)
+  for (const x of [-9, -7.4, -5.8]) add(G.rbox(1.2, 0.7, 1.2, 0.3), m.light, x, WALK_H + 0.35, hz + 0.6);
+  const carA = kit.mat('carA', '#FFFFFF', 0.9);
+  const carB = kit.mat('carB', '#F4F5F7', 0.65, { dl: -0.04 });
+  const zDoor = ctx.door.z - hz;
+  addCar(kit, carA, m.dark, -hx - 4.5, 0.06 + 0.55, zDoor - 4.2, HALF_PI);
+  addCar(kit, carB, m.dark, -hx - 4.5, 0.06 + 0.55, zDoor + 5.6, HALF_PI, 3.8, 1.75);
+
+  // Partes móveis (grupos próprios, fora da geometria estática mesclada do setor)
+  const shell = buildAdmShell(kit, S, ctx);
+  const roof = buildAdmRoof(kit, S, ctx);
+  const inter = buildAdmInterior(kit, S, ctx);
+  const guides = buildAdmGuides(S, ctx);
+  S.adm = {
+    on: false, lift: 0, shellT: 1, labelsOn: false, labelsFading: false, dirty: true, hoverRoom: null,
+    roofGroup: roof.group, roofMeshes: roof.meshes, roofCast: true,
+    shellGroup: shell.group, shellMats: shell.mats, facadeLogo: shell.logoMat,
+    interiorGroup: inter.group, rooms: inter.rooms, guides, labelTimer: 0,
+  };
+}
+
+/** Fachada: paredes externas com faixas de janela, porta, marquise e logo (some na vista explodida). */
+function buildAdmShell(kit, S, ctx) {
+  const { X, Z, outline, door } = ctx;
+  const bk = kit.bucket();
+  const fade = (key, hex, k, o) => { const mt = kit.mat(key, hex, k, o); mt.transparent = true; return mt; };
+  const wall = fade('adm:wall', '#FFFFFF', 0.95);
+  const win = fade('adm:win', '#A3A9B4', 0.22, { dl: -0.06 });
+  const trim = fade('adm:trim', '#FFFFFF', 0.5, { dl: 0.03 });
+  const deep = fade('adm:deep', '#F1F2F5', 1.0, { dl: -0.1, sat: 1.3 });
+  const T = 0.3, H = ADM_C.H;
+
+  for (const s of outline) {
+    const horiz = s.ax === 'h';
+    const mid = (s.lo + s.hi) / 2, len = s.hi - s.lo;
+    const cc = s.c - s.dir * T / 2;                  // face externa alinhada ao limite do pad
+    if (horiz) {
+      bk.add(G.box(len, H, T), wall, X(mid), H / 2, Z(cc));
+      bk.add(G.box(len, 0.2, T + 0.06), trim, X(mid), 0.1, Z(cc + s.dir * 0.03));
+    } else {
+      bk.add(G.box(T, H, len), wall, X(cc), H / 2, Z(mid));
+      bk.add(G.box(T + 0.06, 0.2, len), trim, X(cc + s.dir * 0.03), 0.1, Z(mid));
+    }
+    // Faixas de janela (caixas finas escuras), poupando a porta e a logo
+    const skips = [];
+    if (!horiz && s.dir === -1 && near(s.c, door.x)) skips.push([door.z - 1.3, door.z + 1.3], [ctx.logoZ - 1.95, ctx.logoZ + 1.95]);
+    for (const [a0, a1] of subtractIv(s.lo + 0.8, s.hi - 0.8, skips)) {
+      if (a1 - a0 < 1.2) continue;
+      const cs = s.c + s.dir * 0.02, am = (a0 + a1) / 2;
+      for (const y of [1.4, 3.0]) {
+        if (horiz) bk.add(G.box(a1 - a0, 0.9, 0.08), win, X(am), y, Z(cs));
+        else bk.add(G.box(0.08, 0.9, a1 - a0), win, X(cs), y, Z(am));
+      }
+    }
   }
-  // Faixas de janela (caixas finas escuras)
-  for (const y of [1.5, 3.5]) {
-    add(G.box(A.w - 1.6, 0.9, 0.08), m.dark, A.x, Y0 + y, A.z + A.d / 2 + 0.02);
-    add(G.box(A.w - 1.6, 0.9, 0.08), m.dark, A.x, Y0 + y, A.z - A.d / 2 - 0.02);
-    add(G.box(0.08, 0.9, A.d - 1.6), m.dark, A.x - A.w / 2 - 0.02, Y0 + y, A.z);
+  // Porta de entrada + marquise (fachada oeste, recepção)
+  bk.add(G.box(0.1, 2.3, door.w), win, X(door.x) - 0.03, 1.15, Z(door.z));
+  bk.add(G.box(1.8, 0.16, 3.8), deep, X(door.x) - 0.9, 2.7, Z(door.z));
+  for (const dz of [-1.7, 1.7]) bk.add(G.cyl(0.07, 0.07, 2.75, 6), trim, X(door.x) - 1.7, 1.225, Z(door.z + dz));
+
+  const group = new THREE.Group();
+  group.name = 'adm-fachada';
+  group.position.y = Y0;
+  const meshes = bk.finalize(group);
+  let logoMat = null;
+  if (LOGO) {
+    logoMat = logoMaterial();
+    const mesh = new THREE.Mesh(logoPlane(3.5), logoMat);
+    mesh.position.set(X(door.x) - 0.03, 2.35, Z(ctx.logoZ));
+    mesh.rotation.y = -HALF_PI;                       // normal para oeste; lê da esquerda para a direita
+    mesh.renderOrder = 3;
+    group.add(mesh);
   }
-  add(G.box(B.w - 1.4, 0.9, 0.08), m.dark, B.x, Y0 + 1.5, B.z + B.d / 2 + 0.02);
-  add(G.box(0.08, 0.9, B.d - 1.4), m.dark, B.x + B.w / 2 + 0.02, Y0 + 1.5, B.z);
-  // Entrada + marquise
-  add(G.box(1.6, 2.2, 0.1), m.dark, B.x - 1.5, Y0 + 1.1, B.z + B.d / 2 + 0.03);
-  add(G.box(4, 0.16, 1.8), m.deep, B.x - 1.5, Y0 + 2.6, B.z + B.d / 2 + 0.9);
-  add(G.cyl(0.07, 0.07, 2.6, 6), m.light, B.x - 3.3, Y0 + 1.3, B.z + B.d / 2 + 1.7);
-  add(G.cyl(0.07, 0.07, 2.6, 6), m.light, B.x + 0.3, Y0 + 1.3, B.z + B.d / 2 + 1.7);
+  S.group.add(group);
+  return { group, meshes, mats: [wall, win, trim, deep], logoMat };
+}
+
+/** Cobertura: laje de 0,4 m, platibanda, unidades de telhado e logo grande (sobe na vista explodida). */
+function buildAdmRoof(kit, S, ctx) {
+  const { m } = kit;
+  const { X, Z, fp, plan, outline } = ctx;
+  const bk = kit.bucket();
+  const H = ADM_C.H, T = ADM_C.ROOF_T;
+  const yTop = Y0 + H + T;
+  const o = 0.12;                                     // beiral
+  fp.forEach((b, i) => {
+    const tc = plan.touch[i];
+    const x0 = b.x - (tc[2] ? 0 : o), x1 = b.x + b.w + (tc[3] ? 0 : o);
+    const z0 = b.z - (tc[0] ? 0 : o), z1 = b.z + b.d + (tc[1] ? 0 : o);
+    bk.add(G.box(x1 - x0, T, z1 - z0), m.main, X((x0 + x1) / 2), Y0 + H + T / 2, Z((z0 + z1) / 2));
+  });
+  // Platibanda
+  const P = 0.14, PH = 0.3;
+  for (const s of outline) {
+    const cc = s.c + s.dir * (o - P / 2), a0 = s.lo - o, a1 = s.hi + o, mid = (a0 + a1) / 2;
+    if (s.ax === 'h') bk.add(G.box(a1 - a0, PH, P), m.light, X(mid), yTop + PH / 2, Z(cc));
+    else bk.add(G.box(P, PH, a1 - a0), m.light, X(cc), yTop + PH / 2, Z(mid));
+  }
   // Unidades de cobertura
-  add(G.box(1.9, 0.9, 1.4), m.light, A.x - 2.5, Y0 + A.h + 0.22 + 0.45, A.z + 0.5);
-  add(G.box(1.9, 0.9, 1.4), m.light, A.x + 2, Y0 + A.h + 0.22 + 0.45, A.z - 0.8);
-  add(G.cyl(0.45, 0.45, 0.8, 12), m.deep, A.x + 4, Y0 + A.h + 0.22 + 0.4, A.z + 1);
-  add(G.box(1.5, 0.7, 1.2), m.light, B.x + 1, Y0 + B.h + 0.22 + 0.35, B.z - 0.5);
-  // Calçada de acesso
-  add(G.box(1.8, 0.04, 3.6), m.light, B.x - 1.5, Y0 + 0.02, B.z + B.d / 2 + 2.4);
-  // Floreiras arredondadas
-  for (const x of [-9, -7.4, -5.8]) add(G.rbox(1.2, 0.7, 1.2, 0.3), m.light, x, Y0 + 0.35, A.z + A.d / 2 + 1.4);
+  [[4.5, 3, 1.9, 0.9, 1.4], [9.5, 6.2, 1.6, 0.7, 1.2], [17, 7.5, 1.5, 0.7, 1.2], [22.5, 16, 1.4, 0.8, 1.6]]
+    .forEach(([x, z, w, h, dd]) => bk.add(G.box(w, h, dd), m.light, X(x), yTop + h / 2, Z(z)));
+  bk.add(G.cyl(0.45, 0.45, 0.8, 12), m.deep, X(14), yTop + 0.4, Z(3.5));
+
+  const group = new THREE.Group();
+  group.name = 'adm-cobertura';
+  const meshes = bk.finalize(group);
+  if (LOGO) {
+    const mt = logoMaterial();
+    (S.logoMats = S.logoMats || []).push(mt);
+    const mesh = new THREE.Mesh(logoPlane(8), mt);
+    mesh.rotation.x = -HALF_PI;                       // deitada; o topo da logo aponta para o norte
+    mesh.position.set(X(9.5), yTop + 0.02, Z(16.2));
+    mesh.renderOrder = 3;
+    group.add(mesh);
+  }
+  S.group.add(group);
+  return { group, meshes };
+}
+
+/** Linhas guia tracejadas: dos cantos da cobertura elevada até os cantos do prédio. */
+function buildAdmGuides(S, ctx) {
+  const { X, Z, outline } = ctx;
+  const seen = new Set(), corners = [];
+  const push = (x, z) => { const k = `${x.toFixed(2)}|${z.toFixed(2)}`; if (!seen.has(k)) { seen.add(k); corners.push([x, z]); } };
+  for (const s of outline) {
+    if (s.ax === 'h') { push(s.lo, s.c); push(s.hi, s.c); } else { push(s.c, s.lo); push(s.c, s.hi); }
+  }
+  const n = corners.length;
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(n * 6), ld = new Float32Array(n * 2);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('lineDistance', new THREE.BufferAttribute(ld, 1));
+  const mat = new THREE.LineDashedMaterial({ color: new THREE.Color(ctx.cap), dashSize: 0.5, gapSize: 0.4, transparent: true, opacity: 0, depthWrite: false });
+  const lines = new THREE.LineSegments(geo, mat);
+  lines.frustumCulled = false;
+  lines.visible = false;
+  lines.renderOrder = 4;
+  S.group.add(lines);
+  const bottom = Y0 + 0.02;
+  return {
+    lines, mat,
+    update(lift) {
+      const top = Y0 + ADM_C.H + lift;
+      corners.forEach(([x, z], k) => {
+        pos.set([X(x), bottom, Z(z), X(x), top, Z(z)], k * 6);
+        ld[k * 2] = 0; ld[k * 2 + 1] = top - bottom;
+      });
+      geo.attributes.position.needsUpdate = true;
+      geo.attributes.lineDistance.needsUpdate = true;
+    },
+  };
+}
+
+/** Interior: pisos, paredes de corte (capa escura), portas, mobiliário e plantas — por ambiente. */
+function buildAdmInterior(kit, S, ctx) {
+  const { X, Z, rooms, cap } = ctx;
+  const FL = ADM_C.FLOOR, WH = ADM_C.CUT_H;
+  const plan = planSegments(rooms);
+
+  // Portas e zonas livres (dados): o mobiliário não invade a passagem
+  const zones = [];
+  const addZone = (ax, c, p, w) => (ax === 'h'
+    ? zones.push([p - w / 2 - 0.2, c - 1.0, p + w / 2 + 0.2, c + 1.0])
+    : zones.push([c - 1.0, p - w / 2 - 0.2, c + 1.0, p + w / 2 + 0.2]));
+  const sharedDoor = new Map(), outerDoor = new Map();
+  plan.shared.forEach((sg, i) => {
+    const key = [rooms[sg.a].id, rooms[sg.b].id].sort().join('|');
+    if (!ADM_DOORS.has(key) || sg.hi - sg.lo < 1.1) return;
+    const p = (sg.lo + sg.hi) / 2;
+    sharedDoor.set(i, { p, w: ADM_C.DOOR_W });
+    addZone(sg.ax, sg.c, p, ADM_C.DOOR_W);
+  });
+  plan.outer.forEach((sg, i) => {
+    if (sg.ax === 'v' && sg.dir === -1 && near(sg.c, ctx.door.x) && rooms[sg.room].id === 'recepcao' && ctx.door.z > sg.lo && ctx.door.z < sg.hi) {
+      outerDoor.set(i, { p: ctx.door.z, w: ctx.door.w - 0.1 });
+      addZone(sg.ax, sg.c, ctx.door.z, ctx.door.w);
+    }
+  });
+  const blocked = (x0, z0, w, d) => zones.some(z => x0 < z[2] && x0 + w > z[0] && z0 < z[3] && z0 + d > z[1]);
+
+  const FLOORS = ['#F8F8F6', '#F3F5F7', '#F7F4F0', '#F1F5F4', '#F6F3F7', '#F4F6F1', '#F7F6F2', '#F2F4F7', '#F5F5F5', '#F6F2F3', '#F2F6F6'];
+  const group = new THREE.Group();
+  group.name = 'adm-interior';
+  group.position.y = Y0;
+  group.visible = false;
+
+  const rs = rooms.map((def, i) => {
+    const mats = [];
+    const mk = (name, hex, k, o) => {
+      const mt = kit.mat(`adm${i}:${name}`, hex, k, o);
+      mt.transparent = true; mt.opacity = 0; mt.depthWrite = false;
+      mats.push(mt);
+      return mt;
+    };
+    const R = {
+      i, def, t: 0, hoverT: 0, mats, group: new THREE.Group(), bk: kit.bucket(),
+      floor: mk('floor', FLOORS[i % FLOORS.length], 0.3, { dl: 0.02 }),
+      wall: mk('wall', '#F4F5F7', 0.12),
+      cap: mk('cap', cap, 0, { target: cap }),
+      clay: mk('clay', '#FFFFFF', 0.15),
+      clay2: mk('clay2', '#E3E5EA', 0.22),
+      dark: mk('dark', '#6C7686', 0.1),
+      plant: mk('plant', '#9ACF74', 0, { target: '#7BC650' }),
+    };
+    R.floor.emissive.set(S.ui);
+    R.floor.emissiveIntensity = 0;
+    R.cx = X(def.x + def.w / 2);
+    R.cz = Z(def.z + def.d / 2);
+    R.label = def.w * def.d >= 8 && !/^(circ|corredor)/.test(def.id);
+    return R;
+  });
+
+  // --- pisos ---
+  rs.forEach(R => {
+    const r = R.def;
+    R.bk.add(G.box(r.w, FL, r.d), R.floor, X(r.x + r.w / 2), FL / 2, Z(r.z + r.d / 2));
+  });
+
+  // --- paredes de corte com capa escura ---
+  const piece = (R, ax, c, a0, a1, t) => {
+    const len = a1 - a0, mid = (a0 + a1) / 2;
+    const cx = ax === 'h' ? mid : c, cz = ax === 'h' ? c : mid;
+    const w = ax === 'h' ? len : t, dd = ax === 'h' ? t : len;
+    R.bk.add(G.box(w, WH, dd), R.wall, X(cx), WH / 2, Z(cz));
+    R.bk.add(G.box(w + 0.03, 0.07, dd + 0.03), R.cap, X(cx), WH + 0.035, Z(cz));
+  };
+  const wallRun = (R, ax, c, lo, hi, t, door) => {
+    if (!door) { piece(R, ax, c, lo, hi, t); return; }
+    const g0 = door.p - door.w / 2, g1 = door.p + door.w / 2;
+    if (g0 - lo > 0.05) piece(R, ax, c, lo, g0, t);
+    if (hi - g1 > 0.05) piece(R, ax, c, g1, hi, t);
+  };
+  plan.shared.forEach((sg, i) => wallRun(rs[sg.a], sg.ax, sg.c, sg.lo, sg.hi, 0.15, sharedDoor.get(i)));
+  plan.outer.forEach((sg, i) => wallRun(rs[sg.room], sg.ax, sg.c - sg.dir * 0.11, sg.lo, sg.hi, 0.22, outerDoor.get(i)));
+
+  // --- mobiliário ---
+  const kitF = R => {
+    const r = R.def, add = R.bk.add;
+    const cx = (u, w) => X(r.x + u + w / 2), cz = (v, d) => Z(r.z + v + d / 2);
+    return {
+      ok: (u, v, w, d) => !blocked(r.x + u, r.z + v, w, d),
+      B: (u, v, w, d, h, mt, y0 = 0) => add(G.box(w, h, d), mt, cx(u, w), FL + y0 + h / 2, cz(v, d)),
+      RB: (u, v, w, d, h, mt, y0 = 0, rad = 0.08) => add(G.rbox(w, h, d, rad), mt, cx(u, w), FL + y0 + h / 2, cz(v, d)),
+      C: (u, v, rad, h, mt, y0 = 0) => add(G.cyl(rad, rad, h, 14), mt, cx(u, 0), FL + y0 + h / 2, cz(v, 0)),
+      S: (u, v, rad, mt, y0) => add(G.sphere(rad, 12, 10), mt, cx(u, 0), FL + y0, cz(v, 0)),
+    };
+  };
+  const plant = (R, F, u, v, s = 1) => {
+    if (!F.ok(u - 0.35, v - 0.35, 0.7, 0.7)) return;
+    F.C(u, v, 0.24 * s, 0.34, R.clay2);
+    F.S(u, v, 0.4 * s, R.plant, 0.34 + 0.34 * s);
+    F.S(u + 0.12 * s, v + 0.1 * s, 0.26 * s, R.plant, 0.34 + 0.78 * s);
+  };
+  const desk = (R, F, u, v) => {                      // mesa 1,4 × 0,7 com monitor e cadeira ao sul
+    if (!F.ok(u, v, 1.4, 1.5)) return;
+    F.B(u, v, 1.4, 0.7, 0.05, R.clay, 0.7);
+    F.B(u + 0.04, v + 0.05, 0.05, 0.6, 0.7, R.clay2);
+    F.B(u + 1.31, v + 0.05, 0.05, 0.6, 0.7, R.clay2);
+    F.B(u + 0.45, v + 0.12, 0.5, 0.04, 0.3, R.dark, 0.88);
+    F.B(u + 0.67, v + 0.14, 0.06, 0.06, 0.14, R.clay2, 0.75);
+    F.C(u + 0.7, v + 1.05, 0.23, 0.06, R.clay2, 0.42);
+    F.C(u + 0.7, v + 1.05, 0.03, 0.4, R.clay2, 0.02);
+    F.B(u + 0.5, v + 1.27, 0.4, 0.05, 0.4, R.clay2, 0.5);
+  };
+  const dining = (R, F, u, v) => {                    // mesa 3,0 × 0,9 com dois bancos
+    if (!F.ok(u, v, 3.0, 2.0)) return;
+    F.B(u, v + 0.55, 3.0, 0.9, 0.05, R.clay, 0.72);
+    F.B(u + 0.2, v + 0.65, 0.06, 0.7, 0.72, R.clay2);
+    F.B(u + 2.74, v + 0.65, 0.06, 0.7, 0.72, R.clay2);
+    F.B(u, v + 0.02, 3.0, 0.4, 0.45, R.clay2);
+    F.B(u, v + 1.58, 3.0, 0.4, 0.45, R.clay2);
+  };
+  const lockers = (R, F, u, v, n) => {
+    if (!F.ok(u, v, n * 0.55, 0.45)) return;
+    for (let k = 0; k < n; k++) F.B(u + k * 0.55, v, 0.5, 0.45, 1.8, k % 2 ? R.clay : R.clay2);
+  };
+  const bench = (R, F, u, v, w, dd, eq = 0) => {      // bancada de laboratório com equipamentos
+    if (!F.ok(u, v, w, dd)) return;
+    F.B(u, v, w, dd, 0.82, R.clay2);
+    F.B(u - 0.04, v - 0.04, w + 0.08, dd + 0.08, 0.05, R.clay, 0.82);
+    for (let k = 0; k < eq; k++) F.B(u + 0.5 + k * 1.1, v + dd / 2 - 0.25, 0.6, 0.5, 0.4 + (k % 2) * 0.1, k % 2 ? R.dark : R.clay, 0.87);
+  };
+  const hood = (R, F, u, v) => {                      // capela de exaustão: caixa alta com frente de vidro escuro
+    if (!F.ok(u, v, 0.9, 1.5)) return;
+    F.B(u, v, 0.9, 1.5, 2.3, R.clay2);
+    F.B(u - 0.03, v + 0.15, 0.04, 1.2, 1.1, R.dark, 0.95);
+  };
+
+  rs.forEach(R => {
+    const r = R.def, F = kitF(R);
+    switch (r.furniture) {
+      case 'dining':
+        [[1.2, 0.3], [6.2, 0.3], [0.8, 2.7], [6.4, 2.7]].forEach(([u, v]) => dining(R, F, u, v));
+        plant(R, F, 0.5, 0.5);
+        break;
+      case 'lockers':
+        lockers(R, F, 1.2, 0.05, 13);
+        lockers(R, F, 2.4, 6.65, 11);
+        if (F.ok(2.2, 2.0, 4.2, 0.4)) F.B(2.2, 2.0, 4.2, 0.4, 0.45, R.clay2);
+        if (F.ok(2.2, 3.9, 4.2, 0.4)) F.B(2.2, 3.9, 4.2, 0.4, 0.45, R.clay2);
+        break;
+      case 'office':
+        for (const v of [1.1, 3.0]) for (const u of [0.6, 3.1, 5.6, 8.0]) desk(R, F, u, v);
+        plant(R, F, r.w - 0.5, r.d - 0.5);
+        break;
+      case 'clinic':
+        if (F.ok(6.4, 0.8, 1.2, 2.2)) {
+          F.B(6.6, 0.9, 0.9, 2.0, 0.4, R.clay2);
+          F.RB(6.65, 0.95, 0.8, 1.9, 0.18, R.clay, 0.4, 0.05);
+          F.RB(6.75, 1.0, 0.6, 0.35, 0.1, R.clay, 0.58, 0.05);
+        }
+        if (F.ok(2.0, 0.1, 2.5, 0.45)) { F.B(2.0, 0.1, 1.4, 0.45, 1.7, R.clay2); F.B(3.5, 0.1, 1.0, 0.45, 1.7, R.clay); }
+        if (F.ok(2.0, 2.6, 0.9, 1.0)) { F.B(2.0, 2.6, 0.9, 0.5, 0.75, R.clay); F.C(2.45, 3.35, 0.2, 0.45, R.clay2); }
+        break;
+      case 'meeting':
+        if (F.ok(0.3, 1.4, 2.8, 3.8)) {
+          F.B(1.15, 1.6, 1.1, 3.2, 0.05, R.clay, 0.72);
+          F.B(1.35, 1.8, 0.7, 2.8, 0.72, R.clay2);
+          for (const v of [2.0, 3.2, 4.4]) {
+            F.C(0.65, v, 0.2, 0.45, R.clay2); F.B(0.33, v - 0.2, 0.05, 0.4, 0.4, R.clay2, 0.5);
+            F.C(2.75, v, 0.2, 0.45, R.clay2); F.B(2.97, v - 0.2, 0.05, 0.4, 0.4, R.clay2, 0.5);
+          }
+        }
+        plant(R, F, 0.55, 5.8);
+        break;
+      case 'reception':
+        if (F.ok(2.4, 1.3, 3.6, 1.1)) {
+          F.RB(2.4, 1.3, 3.0, 0.6, 1.05, R.clay, 0, 0.12);
+          F.RB(5.4, 1.3, 0.6, 1.1, 1.05, R.clay, 0, 0.12);
+          F.B(3.4, 1.45, 0.5, 0.04, 0.3, R.dark, 1.08);
+        }
+        plant(R, F, 0.5, 0.38);
+        plant(R, F, 7.0, 0.5, 1.1);
+        if (F.ok(6.2, 2.7, 0.6, 0.6)) F.RB(6.2, 2.7, 0.6, 0.6, 0.45, R.clay2, 0, 0.15);
+        break;
+      case 'counter':
+        if (F.ok(0.5, 0.1, 2.3, 0.6)) F.RB(0.5, 0.1, 2.3, 0.6, 1.0, R.clay, 0, 0.1);
+        if (F.ok(0.4, 3.0, 2.0, 0.4)) F.B(0.4, 3.0, 2.0, 0.4, 1.8, R.clay2);
+        if (F.ok(4.2, 3.0, 1.8, 0.4)) F.B(4.2, 3.0, 1.8, 0.4, 1.8, R.clay2);
+        if (F.ok(1.8, 1.35, 1.8, 0.8)) { F.B(1.8, 1.35, 1.8, 0.8, 0.8, R.clay); F.B(2.3, 1.55, 0.6, 0.4, 0.3, R.dark, 0.8); }
+        break;
+      case 'lab':
+        bench(R, F, 2.4, 3.3, 4.6, 1.0, 3);
+        bench(R, F, 2.4, 6.0, 4.6, 1.0, 3);
+        bench(R, F, 1.6, 0.1, 7.0, 0.6, 3);
+        bench(R, F, 1.6, 9.3, 8.0, 0.6, 4);
+        bench(R, F, 0.1, 3.4, 0.6, 5.0, 0);
+        [0.6, 2.4, 4.2, 6.0].forEach(v => hood(R, F, 9.95, v));
+        [3.3, 4.9, 6.5].forEach(u => F.C(u, 5.2, 0.2, 0.45, R.clay2));
+        break;
+      default:
+        break;
+    }
+    R.bk.finalize(R.group, { pick: false });
+    group.add(R.group);
+  });
+  S.group.add(group);
+  return { group, rooms: rs };
 }
 
 /* ---------- 3.2 Processos ---------- */
@@ -538,6 +1072,28 @@ function buildGas(kit, S) {
     add(bol, m.light, -ix, Y0 + 0.45, z);
     add(bol, m.light, ix, Y0 + 0.45, z);
   }
+
+  // Ponte de tubulação H₂ -> Processos: duas linhas paralelas elevadas (3,5 m) que saem do coletor,
+  // cruzam a lacuna de 3,5 m entre os pads (x local 18 -> 21,5) e entram em Processos até o reator R-201.
+  const yP = Y0 + 3.5, xM = 8.5, xEnd = 26.6;
+  const zA = -0.45, zB = 0.45;
+  pipeY(kit, m.deep, Y0 + 2.9, yP, xM, zA, 0.18);
+  pipeY(kit, m.main, Y0 + 2.9, yP, xM, zB, 0.13);
+  pipeX(kit, m.deep, xM, xEnd, yP, zA, 0.18);           // linha principal de H₂ (alimenta o reator)
+  pipeX(kit, m.main, xM, 24.2, yP, zB, 0.13);           // linha auxiliar (purga/N₂)
+  pipeZ(kit, m.deep, zA, -3.8, yP, xEnd, 0.18);         // desce para o bocal do reator (z -3,65 = parede do vaso)
+  add(G.sphere(0.21, 12, 8), m.deep, xM, yP, zA);
+  add(G.sphere(0.15, 12, 8), m.main, xM, yP, zB);
+  add(G.sphere(0.21, 12, 8), m.deep, xEnd, yP, zA);
+  add(G.cyl(0.27, 0.27, 0.12, 14), m.light, xEnd, yP, -3.55, { rx: HALF_PI });
+  add(G.cyl(0.2, 0.2, 0.1, 12), m.light, 24.2, yP, zB, { rz: HALF_PI });
+  // Suportes em T a cada ~4 m (coluna + travessa sob os dois tubos)
+  for (const x of [11.5, 15.5, 19.7, 23.7]) {
+    const base = x > 18.2 && x < 21.3 ? 0.06 : Y0;       // sobre o asfalto na lacuna entre os setores
+    const top = yP - 0.18 - 0.22;
+    add(G.box(0.3, top - base, 0.3), m.light, x, base + (top - base) / 2, 0);
+    add(G.box(0.3, 0.22, 1.8), m.light, x, top + 0.11, 0);
+  }
 }
 
 /* ---------- 3.4 Tanques (glicerol / PG) ---------- */
@@ -612,6 +1168,7 @@ function buildTanks(kit, S) {
   // Caminhão estacionado na baia
   const mats = { cab: m.light, trailer: m.main, dark: m.dark };
   addTruckStatic(kit, mats, bx - 0.4, Y0, zc - 0.3, Math.PI, true);
+  addTruckLogos(S, bx - 0.4, Y0, zc - 0.3, Math.PI, true);
 }
 
 /* ---------- 3.5 Utilidades ---------- */
@@ -722,6 +1279,87 @@ function buildETE(kit, S) {
 }
 
 /* ---------- 3.7 Áreas verdes ---------- */
+/** Lagoa da Área Verde 02: contorno orgânico (raio em função do ângulo; suave e fechado), ≈ 14 × 9 m. */
+const POND = { a: 7.0, b: 4.5, rim: 0.55, ph: [0.7, 2.1, 4.0], dx: 1.5, dz: -0.5, level: 0.3 };
+function pondRadius(th) {
+  const e = (POND.a * POND.b) / Math.hypot(POND.b * Math.cos(th), POND.a * Math.sin(th));
+  return e * (1 + 0.10 * Math.sin(2 * th + POND.ph[0]) + 0.07 * Math.sin(3 * th + POND.ph[1]) + 0.04 * Math.sin(5 * th + POND.ph[2]));
+}
+/** Torna indexada uma geometria não indexada (permite mesclar com caixas no mesmo balde). */
+function toIndexed(g) {
+  if (!g.index) g.setIndex(Array.from({ length: g.attributes.position.count }, (_, i) => i));
+  return g;
+}
+/**
+ * Caminho fechado no plano (x, -z) -> após rotateX(-90°) vira (x, z) no mundo.
+ * Sentido horário no plano da forma (contorno externo); `ccw = true` inverte (para furos).
+ */
+function pondPath(Ctor, pc, off, ccw = false, n = 72) {
+  const p = new Ctor();
+  for (let k = 0; k < n; k++) {
+    const i = ccw ? n - k : k;
+    const th = (i / n) * Math.PI * 2, r = pondRadius(th) + off;
+    const x = pc.x + r * Math.cos(th), y = -(pc.z + r * Math.sin(th));
+    if (k === 0) p.moveTo(x, y); else p.lineTo(x, y);
+  }
+  p.closePath();
+  return p;
+}
+/** Água: leque de anéis com cor por vértice (borda #bfe3e6 -> centro #8fcfd6). */
+function pondWaterGeometry(pc, n = 64) {
+  const rings = [[1.0, '#bfe3e6'], [0.74, '#b0dce1'], [0.48, '#a0d5db'], [0.22, '#8fcfd6']];
+  const pos = [], col = [], uv = [], idx = [];
+  const c = new THREE.Color();
+  rings.forEach(([sc, hex]) => {
+    c.set(hex);
+    for (let i = 0; i < n; i++) {
+      const th = (i / n) * Math.PI * 2, r = pondRadius(th) * sc;
+      const x = pc.x + r * Math.cos(th), z = pc.z + r * Math.sin(th);
+      pos.push(x, POND.level, z);
+      col.push(c.r, c.g, c.b);
+      uv.push(x * 0.07, z * 0.07);
+    }
+  });
+  c.set('#8fcfd6');
+  pos.push(pc.x, POND.level, pc.z); col.push(c.r, c.g, c.b); uv.push(pc.x * 0.07, pc.z * 0.07);
+  const ctr = rings.length * n;
+  for (let k = 0; k < rings.length - 1; k++) for (let i = 0; i < n; i++) {
+    const o0 = k * n + i, o1 = k * n + ((i + 1) % n), i0 = (k + 1) * n + i, i1 = (k + 1) * n + ((i + 1) % n);
+    idx.push(o0, i0, o1, i0, i1, o1);
+  }
+  const last = (rings.length - 1) * n;
+  for (let i = 0; i < n; i++) idx.push(last + i, ctr, last + ((i + 1) % n));
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+/** Textura procedural de ondulações suaves (multiplicada pela cor da água; deriva lentamente). */
+function makeRippleTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, 128, 128);
+  const rnd = mulberry32(99);
+  g.lineCap = 'round';
+  for (let i = 0; i < 26; i++) {
+    const x = rnd() * 128, y = rnd() * 128, r = 6 + rnd() * 14, a = rnd() * Math.PI * 2;
+    g.strokeStyle = `rgba(120,175,190,${0.10 + rnd() * 0.12})`;
+    g.lineWidth = 1 + rnd() * 1.4;
+    for (const ox of [-128, 0, 128]) for (const oy of [-128, 0, 128]) {
+      g.beginPath(); g.arc(x + ox, y + oy, r, a, a + 1.2 + rnd() * 0.6); g.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function buildGreen(kit, S) {
   const { add, mat } = kit;
   const ground = mat('ground', '#A6D97A', 0, { target: '#8CCB5C' });
@@ -734,16 +1372,43 @@ function buildGreen(kit, S) {
   const rand = mulberry32(20261207);
   const GH = 0.4;
 
+  // Lagoa na Área Verde 02 (segundo retângulo)
+  const pr = S.local[1] || null;
+  const pc = pr ? { x: pr.cx + POND.dx, z: pr.cz + POND.dz } : null;
+  const inPond = (x, z, margin) => {
+    const dx = x - pc.x, dz = z - pc.z;
+    return Math.hypot(dx, dz) < pondRadius(Math.atan2(dz, dx)) + POND.rim + margin;
+  };
+
   const totalArea = S.local.reduce((a, r) => a + r.w * r.d, 0);
   const placed = [];
   S.local.forEach(r => {
-    add(G.box(r.w, GH, r.d), ground, r.cx, GH / 2, r.cz);
+    if (pc && r === pr) {
+      // Terreno com furo para a lagoa (borda externa da moldura de pedra)
+      const shape = new THREE.Shape();
+      shape.moveTo(r.cx - r.w / 2, -(r.cz - r.d / 2));
+      shape.lineTo(r.cx + r.w / 2, -(r.cz - r.d / 2));
+      shape.lineTo(r.cx + r.w / 2, -(r.cz + r.d / 2));
+      shape.lineTo(r.cx - r.w / 2, -(r.cz + r.d / 2));
+      shape.closePath();
+      shape.holes.push(pondPath(THREE.Path, pc, POND.rim, true));
+      const gg = new THREE.ExtrudeGeometry(shape, { depth: GH, bevelEnabled: false });
+      gg.rotateX(-HALF_PI);
+      add(toIndexed(gg), ground, 0, 0, 0);
+      S.pondHole = { index: S.local.indexOf(r), pts: Array.from({ length: 72 }, (_, i) => {
+        const th = (i / 72) * Math.PI * 2, rr = pondRadius(th) + POND.rim;
+        return [pc.x + rr * Math.cos(th), pc.z + rr * Math.sin(th)];
+      }) };
+    } else {
+      add(G.box(r.w, GH, r.d), ground, r.cx, GH / 2, r.cz);
+    }
     const n = Math.round((40 * r.w * r.d) / totalArea);
     let tries = 0;
     while (placed.filter(p => p.rect === r).length < n && tries++ < 400) {
       const x = r.cx + (rand() - 0.5) * (r.w - 4);
       const z = r.cz + (rand() - 0.5) * (r.d - 4);
       if (placed.some(p => (p.x - x) ** 2 + (p.z - z) ** 2 < 3.6 * 3.6)) continue;
+      if (pc && r === pr && inPond(x, z, 2.6)) continue;           // árvores longe da lagoa
       placed.push({ x, z, rect: r });
       const s = 0.8 + rand() * 0.5;
       const type = Math.floor(rand() * 3);
@@ -767,10 +1432,65 @@ function buildGreen(kit, S) {
       const x = r.cx + (rand() - 0.5) * (r.w - 2);
       const z = r.cz + (rand() - 0.5) * (r.d - 2);
       if (placed.some(p => (p.x - x) ** 2 + (p.z - z) ** 2 < 2.2 * 2.2)) continue;
+      if (pc && r === pr && inPond(x, z, 1.4)) continue;
       const s = 0.6 + rand() * 0.5;
       add(G.sphere(1, 10, 8), greens[1 + (i % 2)], x, GH + 0.35 * s, z, { sx: s, sy: s * 0.7, sz: s });
     }
   });
+
+  if (!pc) return;
+
+  // Moldura de pedra clara (anel extrudado) + pedras, vitórias-régias
+  const rim = mat('rim', '#ECE8E0', 0, { target: '#DCD6C8' });
+  const rock = mat('rock', '#D3CFC6', 0, { target: '#BDB8AC' });
+  const lily = mat('lily', '#7DBB58', 0, { target: '#62AA3E' });
+  const flower = mat('flower', '#F6DCE5', 0, { target: '#F2BDD0' });
+  const ring = pondPath(THREE.Shape, pc, POND.rim);
+  ring.holes.push(pondPath(THREE.Path, pc, 0, true));
+  const rg = new THREE.ExtrudeGeometry(ring, { depth: 0.5, bevelEnabled: false });
+  rg.rotateX(-HALF_PI);
+  add(toIndexed(rg), rim, 0, 0, 0);
+
+  const rockAt = (th, off, sx, sy, sz, ry = 0) => {
+    const r0 = pondRadius(th) + POND.rim + off;
+    add(G.sphere(1, 9, 7), rock, pc.x + r0 * Math.cos(th), GH + 0.05 + sy * 0.4, pc.z + r0 * Math.sin(th), { sx, sy, sz, ry });
+  };
+  rockAt(0.35, 0.35, 0.62, 0.42, 0.5, 0.4);
+  rockAt(0.62, 0.55, 0.36, 0.26, 0.34, 1.1);
+  rockAt(1.75, 0.3, 0.55, 0.38, 0.66, 0.2);
+  rockAt(2.7, 0.4, 0.7, 0.45, 0.5, 2.0);
+  rockAt(3.9, 0.3, 0.4, 0.3, 0.45, 0.7);
+  rockAt(4.7, 0.45, 0.6, 0.4, 0.52, 1.6);
+  rockAt(5.6, 0.25, 0.34, 0.24, 0.3, 0.3);
+  // Duas pedras dentro d'água, junto à borda
+  const inRock = (th, k, sc) => {
+    const r0 = pondRadius(th) * k;
+    add(G.sphere(1, 9, 7), rock, pc.x + r0 * Math.cos(th), POND.level + 0.02, pc.z + r0 * Math.sin(th), { sx: sc, sy: sc * 0.55, sz: sc * 0.8 });
+  };
+  inRock(2.3, 0.82, 0.42);
+  inRock(5.0, 0.86, 0.34);
+  // Vitórias-régias
+  [[0.5, 0.35, 0.5, true], [2.0, 0.5, 0.42, false], [4.1, 0.45, 0.38, false]].forEach(([th, k, rr, fl]) => {
+    const r0 = pondRadius(th) * k, x = pc.x + r0 * Math.cos(th), z = pc.z + r0 * Math.sin(th);
+    add(G.cyl(rr, rr, 0.03, 16), lily, x, POND.level + 0.03, z);
+    if (fl) add(G.sphere(0.13, 8, 6), flower, x + 0.1, POND.level + 0.12, z);
+  });
+
+  // Água (malha própria: cor por vértice + textura que deriva devagar)
+  const tex = makeRippleTexture();
+  tex.repeat.set(1, 1);
+  const wmat = new THREE.MeshStandardMaterial({
+    color: 0xffffff, vertexColors: true, map: tex, roughness: 0.22, metalness: 0,
+    emissive: new THREE.Color('#bfe3e6'), emissiveIntensity: 0.05, side: THREE.DoubleSide,
+  });
+  const white = new THREE.Color(0xffffff);
+  S.mats.push({ mat: wmat, base: white, target: white });
+  const water = new THREE.Mesh(pondWaterGeometry(pc), wmat);
+  water.receiveShadow = true;
+  water.userData.sector = S.id;
+  S.group.add(water);
+  S.pick.push(water);
+  S.pond = { tex, mat: wmat };
 }
 
 /* ---------- 3.8 Estacionamento e acesso ---------- */
@@ -782,6 +1502,14 @@ function buildParking(kit, S) {
   const line = mat('line', '#C9CDD4', 0.55, { dl: -0.1 });
   const carA = mat('carA', '#FFFFFF', 0.9);
   const carB = mat('carB', '#F4F5F7', 0.65, { dl: -0.04 });
+  const carC = mat('carC', '#E4E6EA', 0.6, { dl: -0.04 });
+  const glass = mat('carGlass', '#7E8898', 0.4, { dl: -0.05 });
+  // Tons suaves para dar vida (lilás, azul-claro, areia)
+  const tints = [
+    mat('carLilac', '#B9B0E3', 0.35, { dl: 0.02 }),
+    mat('carBlue', '#A9C6E8', 0.35, { dl: 0.02 }),
+    mat('carSand', '#E6D2AE', 0.35, { dl: 0.02 }),
+  ];
   const stall = 2.6;
   const zStart = -26;
   const nStalls = 20;
@@ -798,22 +1526,30 @@ function buildParking(kit, S) {
   // Faixas de pedestre
   for (let k = 0; k < 6; k++) add(G.box(0.5, 0.03, 4), line, -8.2 + k * 1.0, Y0 + 0.02, 14);
 
-  // Carros: blocos arredondados em vagas sorteadas (sementes fixas)
+  // Carros: ~70% das vagas ocupadas, sorteadas com semente fixa (mulberry32). Sempre dentro da vaga
+  // (colunas A: x -14..-9, B: -3..2, C: 2..7; passo 2,6 m) e longe da via interna (x > 12).
+  const slotsX = [-11.6, -0.5, 4.5];
   const slots = [];
   for (let i = 0; i < nStalls; i++) {
     const z = zStart + (i + 0.5) * stall;
-    slots.push([-11.5, z], [-0.5, z], [4.5, z]);
+    for (const x of slotsX) slots.push([x, z]);
   }
   const rand = mulberry32(777);
   for (let i = slots.length - 1; i > 0; i--) {
     const j = Math.floor(rand() * (i + 1));
     [slots[i], slots[j]] = [slots[j], slots[i]];
   }
-  slots.slice(0, 11).forEach(([x, z], i) => {
-    const body = i % 2 ? carA : carB;
-    const off = (rand() - 0.5) * 0.5;
-    add(G.rbox(4.1, 0.75, 1.8, 0.3), body, x + off, Y0 + 0.55, z);
-    add(G.rbox(2.1, 0.6, 1.55, 0.25), m.dark, x + off - 0.2, Y0 + 1.15, z);
+  const nCars = Math.round(slots.length * 0.7);
+  const tintAt = new Map([[3, 0], [12, 1], [21, 2], [31, 0]]);       // 4 carros coloridos
+  const whites = [carA, carB, carA, carC];
+  slots.slice(0, nCars).forEach(([x, z], i) => {
+    const body = tintAt.has(i) ? tints[tintAt.get(i)] : whites[Math.floor(rand() * whites.length)];
+    const kind = rand();                                             // hatch · sedã · SUV
+    const len = kind < 0.25 ? 3.75 : kind > 0.8 ? 4.2 : 4.0;
+    const hgt = kind > 0.8 ? 0.85 : 0.75;
+    const wid = kind > 0.8 ? 1.85 : 1.75;
+    const dx = (rand() - 0.5) * 0.24, dz = (rand() - 0.5) * 0.24;
+    addCar(kit, body, glass, x + dx, Y0 + 0.55 + (hgt - 0.75) / 2, z + dz, rand() < 0.5 ? 0 : Math.PI, len, wid, hgt);
   });
 
   // Guarita com cancela
@@ -848,6 +1584,7 @@ const FRAME_H = { building: 6, process: 22, gas: 5, tanks: 9, utilities: 17, ete
 
 const sectors = [];
 const byId = new Map();
+let admSector = null;                    // setor com a vista interior explodida
 
 /** Textura procedural fina (grade + ruído) que surge sobre o piso do setor selecionado. */
 let _gridCanvas = null;
@@ -940,7 +1677,20 @@ function buildOverlay(S) {
     const mt = S.overlayMat.clone();
     mt.map = tex;
     const top = S.data.kind === 'green' ? 0.4 : PAD_H;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(r.w, r.d), mt);
+    let geom;
+    if (S.pondHole && S.local.indexOf(r) === S.pondHole.index) {
+      // Plano com furo para a lagoa (para a textura de seleção não cobrir a água)
+      const sh = new THREE.Shape();
+      sh.moveTo(-r.w / 2, -r.d / 2); sh.lineTo(r.w / 2, -r.d / 2); sh.lineTo(r.w / 2, r.d / 2); sh.lineTo(-r.w / 2, r.d / 2); sh.closePath();
+      const hole = new THREE.Path();
+      S.pondHole.pts.forEach(([x, z], i) => (i ? hole.lineTo(x - r.cx, -(z - r.cz)) : hole.moveTo(x - r.cx, -(z - r.cz))));
+      hole.closePath();
+      sh.holes.push(hole);
+      geom = new THREE.ShapeGeometry(sh);
+      const p = geom.attributes.position, uv = geom.attributes.uv;
+      for (let i = 0; i < p.count; i++) uv.setXY(i, (p.getX(i) + r.w / 2) / r.w, (p.getY(i) + r.d / 2) / r.d);
+    } else geom = new THREE.PlaneGeometry(r.w, r.d);
+    const mesh = new THREE.Mesh(geom, mt);
     mesh.rotation.x = -HALF_PI;
     mesh.position.set(r.cx, top + 0.012, r.cz);
     mesh.renderOrder = 1;
@@ -995,6 +1745,7 @@ function buildSector(d) {
     scene.add(S.group);
     sectors.push(S);
     byId.set(S.id, S);
+    if (S.adm) admSector = S;
   }
 }
 
@@ -1009,7 +1760,11 @@ function applySector(S) {
     if (S.ghostT > 0.001) _c.lerp(GHOST_COLOR, GHOST_MIX * S.ghostT);
     mat.color.copy(_c);
   }
-  const op = clamp(S.colorT, 0, 1) * 0.9;
+  // Logos mantêm as cores reais; só ficam translúcidas (~0,35) quando outro setor está selecionado
+  const lo = 1 - 0.65 * clamp(S.ghostT, 0, 1);
+  if (S.logoMats) for (const lm of S.logoMats) lm.opacity = lo;
+  if (S.adm && S.adm.facadeLogo) S.adm.facadeLogo.opacity = lo * Math.min(1, S.adm.shellT * 1.25);
+  const op = clamp(S.outlineT, 0, 1) * 0.9; // textura só no setor selecionado
   for (const mesh of S.overlays) {
     mesh.material.opacity = op;
     mesh.visible = op > 0.01;
@@ -1021,15 +1776,16 @@ function applySector(S) {
 function updateVisualTargets() {
   const sel = state.selected;
   for (const S of sectors) {
-    const inFlow = FLOW.includes(S.id);
+    const inFlow = flows.some(f => f.ids.includes(S.id));
     let color = 0, ghost = 0, outline = 0;
     if (sel && sel === S) { color = 1; outline = 1; }
     else if (sel) { if (state.fluxo && inFlow) color = 0.5; else ghost = 1; }
-    else if (state.fluxo) { if (inFlow) color = 0.5; else ghost = 0.7; }
+    else if (state.fluxo) { if (inFlow) color = 1; else ghost = 0.7; }
+    else color = 1; // visão geral: todos os setores coloridos
     const mark = () => { S.dirty = true; };
     tweenProp(S, 'colorT', color, dur(0.8), { onUpdate: mark });
     tweenProp(S, 'ghostT', ghost, dur(0.8), { onUpdate: mark });
-    tweenProp(S, 'outlineT', outline, dur(0.8));
+    tweenProp(S, 'outlineT', outline, dur(0.8), { onUpdate: mark });
   }
 }
 
@@ -1206,6 +1962,7 @@ function buildTrucks() {
   const smooth = roundPath(loop, 7, true, 6);
   roadLoopCurve = new THREE.CatmullRomCurve3(smooth, true, 'centripetal');
 
+  const logoMat = LOGO ? logoMaterial() : null;       // logo C3 BIO nas duas laterais dos semirreboques
   const offsets = [0, 0.34, 0.68];
   const tankerFlags = [true, false, true];
   offsets.forEach((u, i) => {
@@ -1218,6 +1975,7 @@ function buildTrucks() {
       mesh.receiveShadow = true;
       g.add(mesh);
     }
+    if (logoMat) truckLogoMeshes(tankerFlags[i], logoMat).forEach(lm => g.add(lm));
     scene.add(g);
     trucks.push({ group: g, u });
   });
@@ -1238,33 +1996,22 @@ function updateTrucks(dt) {
   }
 }
 
-/* ---- Linha de fluxo: glicerol -> processos -> estoque ---- */
-const flow = { visible: 0, mats: [], beads: [], curve: null, group: null };
+/* ---- Linhas de fluxo: glicerol -> processos -> estoque  e  H₂ -> reator ---- */
+const flows = [];
 
-function buildFlow() {
-  const c = id => byId.get(id).center;
-  const [gly, proc, est] = FLOW.map(c);
-  const y = 0.9;
-  // Sai do glicerol, segue a via leste, entra em processos e desce pela via até o estoque
-  const roadX = 102.5 - OFF.x;
-  const pts = [
-    new THREE.Vector3(gly.x, y, gly.z),
-    new THREE.Vector3(roadX, y, gly.z),
-    new THREE.Vector3(roadX, y, proc.z),
-    new THREE.Vector3(proc.x, y, proc.z),
-    new THREE.Vector3(proc.x, y, 52 - OFF.z),
-    new THREE.Vector3(est.x, y, est.z),
-  ];
+/** Linha animada (brilho + tracejado em movimento + esferas) sobre uma polilinha suavizada. */
+function makeFlow(pts, color, ids, { beads = 6, speed = 0.045 } = {}) {
+  const f = { visible: 0, mats: [], beads: [], curve: null, group: null, ids, speed };
   const smooth = roundPath(pts, 7, false, 8);
-  flow.curve = new THREE.CatmullRomCurve3(smooth, false, 'centripetal');
+  f.curve = new THREE.CatmullRomCurve3(smooth, false, 'centripetal');
   const positions = [];
-  flow.curve.getSpacedPoints(220).forEach(p => positions.push(p.x, p.y, p.z));
+  f.curve.getSpacedPoints(220).forEach(p => positions.push(p.x, p.y, p.z));
   const geo = new LineGeometry();
   geo.setPositions(positions);
 
-  const glow = new LineMaterial({ color: FLOW_COLOR, linewidth: 11, transparent: true, opacity: 0, depthTest: false, depthWrite: false });
+  const glow = new LineMaterial({ color, linewidth: 11, transparent: true, opacity: 0, depthTest: false, depthWrite: false });
   const dashed = new LineMaterial({
-    color: FLOW_COLOR, linewidth: 4, transparent: true, opacity: 0, depthTest: false, depthWrite: false,
+    color, linewidth: 4, transparent: true, opacity: 0, depthTest: false, depthWrite: false,
     dashed: true, dashSize: 3.2, gapSize: 2.4,
   });
   [glow, dashed].forEach(mt => mt.resolution.set(window.innerWidth, window.innerHeight));
@@ -1275,36 +2022,211 @@ function buildFlow() {
   lineGlow.renderOrder = 10;
   lineDash.renderOrder = 11;
 
-  flow.group = new THREE.Group();
-  flow.group.add(lineGlow, lineDash);
-  flow.group.visible = false;
-  flow.mats = [{ mat: glow, max: 0.2 }, { mat: dashed, max: 0.95 }];
-  flow.dashMat = dashed;
+  f.group = new THREE.Group();
+  f.group.add(lineGlow, lineDash);
+  f.group.visible = false;
+  f.mats = [{ mat: glow, max: 0.2 }, { mat: dashed, max: 0.95 }];
+  f.dashMat = dashed;
 
   // Esferas luminosas que percorrem o caminho
   const beadGeo = new THREE.SphereGeometry(0.7, 14, 10);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < beads; i++) {
     const mt = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthTest: false, toneMapped: false });
     const mesh = new THREE.Mesh(beadGeo, mt);
     mesh.renderOrder = 12;
-    flow.group.add(mesh);
-    flow.beads.push({ mesh, u: i / 6 });
-    flow.mats.push({ mat: mt, max: 1, bead: true });
+    f.group.add(mesh);
+    f.beads.push({ mesh, u: i / beads });
+    f.mats.push({ mat: mt, max: 1, bead: true });
   }
-  scene.add(flow.group);
+  scene.add(f.group);
+  flows.push(f);
+  return f;
+}
+
+function buildFlow() {
+  const c = id => byId.get(id).center;
+  const y = 0.9;
+  const P = (x, z) => new THREE.Vector3(x - OFF.x, y, z - OFF.z);   // coordenadas do terreno (m) -> mundo
+  // Glicerol: sai dos tanques, segue a via leste, cruza a área de processos e chega à alimentação (P-101)
+  const end = P(56.5, 15.2); end.y = 2.4;                         // centro do vaso de carga
+  makeFlow([P(136, 55), P(103, 55), P(103, 23), P(56.5, 23), end],
+    0xE0A526, ['glicerol', 'processos']);
+  // Propilenoglicol: desce da destilação direto para o estoque de PG
+  makeFlow([P(78, 14), P(78, 63)], FLOW_COLOR, ['processos', 'estoque'], { beads: 5 });
+  // Utilidades: água de resfriamento / vapor entre as torres e processos
+  makeFlow([P(83, 13.5), P(119, 13.5)], 0x8B7CF6, ['processos', 'torres'], { beads: 4, speed: 0.06 });
+
+  // H₂: acompanha a ponte de tubulação (x local 8,5 -> 26,6 a 3,8 m) até o bocal do reator R-201
+  const h2 = c('h2');
+  const yP = Y0 + 3.5;
+  makeFlow([
+    new THREE.Vector3(h2.x - 5, yP, h2.z - 0.45),
+    new THREE.Vector3(h2.x + 26.6, yP, h2.z - 0.45),
+    new THREE.Vector3(h2.x + 26.6, yP, h2.z - 3.7),
+  ], FLOW_H2_COLOR, FLOW_H2, { beads: 4, speed: 0.05 });
 }
 
 function updateFlow(dt) {
-  if (!flow.group) return;
-  const v = flow.visible;
-  flow.group.visible = v > 0.002;
-  if (!flow.group.visible) return;
-  for (const f of flow.mats) f.mat.opacity = f.max * v;
-  if (!reduced()) {
-    flow.dashMat.dashOffset -= dt * 5;
-    for (const b of flow.beads) b.u = (b.u + dt * 0.045) % 1;
+  for (const f of flows) {
+    const v = f.visible;
+    f.group.visible = v > 0.002;
+    if (!f.group.visible) continue;
+    for (const m of f.mats) m.mat.opacity = m.max * v;
+    if (!reduced()) {
+      f.dashMat.dashOffset -= dt * 5;
+      for (const b of f.beads) b.u = (b.u + dt * f.speed) % 1;
+    }
+    for (const b of f.beads) f.curve.getPointAt(b.u, b.mesh.position);
   }
-  for (const b of flow.beads) flow.curve.getPointAt(b.u, b.mesh.position);
+}
+
+/* ---- Vista interior explodida do ADM ---- */
+let roomLayer = null;
+
+/** Aplica o estado animado (cobertura, fachada, interior, guias) às malhas. */
+function updateADM() {
+  const S = admSector;
+  if (!S) return;
+  const A = S.adm;
+  A.dirty = false;
+  // Cobertura sobe; deixa de projetar sombra quando afastada (para não escurecer a planta revelada)
+  A.roofGroup.position.y = A.lift * ADM_C.LIFT;
+  const cast = A.lift < 0.02;
+  if (cast !== A.roofCast) { A.roofCast = cast; A.roofMeshes.forEach(m => { m.castShadow = cast; }); }
+  // Fachada: encolhe em Y (afunda no piso) e esmaece
+  const k = A.shellT;
+  A.shellGroup.visible = k > 0.005;
+  A.shellGroup.scale.y = Math.max(0.001, k);
+  const op = Math.min(1, k * 1.25);
+  for (const mt of A.shellMats) { mt.opacity = op; mt.depthWrite = op > 0.98; }
+  // Linhas guia tracejadas acompanham a cobertura
+  const g = A.guides;
+  g.lines.visible = A.lift > 0.002;
+  if (g.lines.visible) {
+    g.update(A.lift * ADM_C.LIFT);
+    g.mat.opacity = 0.6 * Math.min(1, A.lift * 3);
+  }
+  // Ambientes: sobem de y-1,3 m com fade (escalonados)
+  let any = false;
+  for (const R of A.rooms) {
+    const t = R.t;
+    R.group.visible = t > 0.003;
+    if (R.group.visible) any = true;
+    R.group.position.y = -(1 - t) * 1.3;
+    for (const mt of R.mats) { mt.opacity = t; mt.depthWrite = t > 0.98; }
+  }
+  A.interiorGroup.visible = any;
+  S.dirty = true;                                    // recalcula cores/opacidade das logos
+}
+
+/** Abre (explode) ou fecha o interior do ADM, com animações escalonadas. */
+function setExplode(on) {
+  const S = admSector;
+  if (!S) return;
+  const A = S.adm;
+  if (A.on === on) { updateInteriorBtn(); return; }
+  A.on = on;
+  const mark = () => { A.dirty = true; };
+  const n = A.rooms.length;
+  clearTimeout(A.labelTimer);
+  if (on) {
+    tweenProp(A, 'lift', 1, dur(1.4), { ease: easeInOutCubic, onUpdate: mark });
+    tweenProp(A, 'shellT', 0, dur(0.9), { delay: dur(0.2), ease: easeInOutCubic, onUpdate: mark });
+    A.rooms.forEach((R, i) => tweenProp(R, 't', 1, dur(0.75), { delay: dur(0.5 + i * 0.06), ease: easeOutCubic, onUpdate: mark }));
+    A.labelTimer = setTimeout(() => {
+      if (!A.on) return;
+      A.labelsOn = true; A.labelsFading = true;
+      if (roomLayer) roomLayer.classList.add('on');
+    }, dur(0.5 + n * 0.06 + 0.45) * 1000);
+  } else {
+    if (A.labelsOn || A.labelsFading) {
+      A.labelsOn = false;
+      if (roomLayer) roomLayer.classList.remove('on');
+      A.labelTimer = setTimeout(() => { A.labelsFading = false; }, 700);
+    }
+    A.rooms.forEach((R, i) => tweenProp(R, 't', 0, dur(0.45), { delay: dur((n - 1 - i) * 0.03), ease: easeInOutCubic, onUpdate: mark }));
+    tweenProp(A, 'shellT', 1, dur(0.8), { delay: dur(0.35), ease: easeInOutCubic, onUpdate: mark });
+    tweenProp(A, 'lift', 0, dur(1.2), { delay: dur(0.3), ease: easeInOutCubic, onUpdate: mark });
+  }
+  updateInteriorBtn();
+}
+
+/** Rótulos HTML dos ambientes (pílulas de vidro), posicionados a cada quadro por projeção. */
+function buildRoomLabels() {
+  const S = admSector;
+  if (!S) return;
+  roomLayer = document.createElement('div');
+  roomLayer.className = 'room-labels';
+  roomLayer.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(roomLayer);
+  let n = 0;
+  S.adm.rooms.forEach(R => {
+    if (!R.label) return;
+    const el = document.createElement('div');
+    el.className = 'room-pill';
+    el.textContent = R.def.name;
+    el.style.setProperty('--i', String(n++));
+    const hot = v => {
+      tweenProp(R, 'hoverT', v, dur(0.25), { ease: easeOutCubic, onUpdate: x => { R.floor.emissiveIntensity = 0.3 * x; } });
+      el.classList.toggle('hot', v > 0);
+    };
+    el.addEventListener('pointerenter', () => hot(1));
+    el.addEventListener('pointerleave', () => hot(0));
+    roomLayer.appendChild(el);
+    R.pill = el;
+  });
+}
+
+const _lp = new THREE.Vector3();
+const _lc = new THREE.Vector3();
+function updateRoomLabels() {
+  const S = admSector;
+  if (!S || !roomLayer) return;
+  const A = S.adm;
+  if (!A.labelsOn && !A.labelsFading) return;
+  camera.updateMatrixWorld();
+  const w = window.innerWidth, h = window.innerHeight;
+  for (const R of A.rooms) {
+    const el = R.pill;
+    if (!el) continue;
+    _lp.set(R.cx, Y0 + ADM_C.FLOOR + 1.7, R.cz).add(S.group.position);
+    _lc.copy(_lp).applyMatrix4(camera.matrixWorldInverse);
+    let vis = _lc.z < -camera.near * 2;                  // atrás da câmera -> oculta
+    let px = 0, py = 0;
+    if (vis) {
+      _lp.project(camera);
+      px = (_lp.x * 0.5 + 0.5) * w;
+      py = (-_lp.y * 0.5 + 0.5) * h;
+      vis = Math.abs(_lp.x) < 1.04 && Math.abs(_lp.y) < 1.04;   // fora da tela -> oculta
+    }
+    el.style.visibility = vis ? 'visible' : 'hidden';
+    if (vis) el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -50%)`;
+  }
+}
+
+/** Botão "Ver interior" / "Fechar interior" no painel de informações (apenas ADM). */
+function updateInteriorBtn() {
+  const btn = $('#btnInterior');
+  if (!btn) return;
+  const S = admSector;
+  const show = !!(S && state.selected === S);
+  btn.hidden = !show;
+  if (!show) return;
+  const on = S.adm.on;
+  $('#btnInteriorLabel').textContent = on ? 'Fechar interior' : 'Ver interior';
+  btn.setAttribute('aria-pressed', String(on));
+}
+function setupInteriorBtn() {
+  const btn = $('#btnInterior');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const S = admSector;
+    if (!S || state.selected !== S) return;
+    const next = !S.adm.on;
+    S.adm.autoOpen = next;
+    setExplode(next);
+    flyTo(Object.assign(sectorFrame(S, next), { view: viewTarget(true), duration: 1.2 }));
+  });
 }
 
 /* =============================================================
@@ -1353,8 +2275,17 @@ const OVERVIEW = { phi: 0.95, theta: 0.74, extent: 200, target: new THREE.Vector
 function overviewFrame() {
   return { target: OVERVIEW.target.clone(), radius: fitDistance(OVERVIEW.extent, false), phi: OVERVIEW.phi, theta: OVERVIEW.theta };
 }
-function sectorFrame(S) {
-  const extent = 2.7 * S.R + 26;
+function sectorFrame(S, open = !!(S.adm && (S.adm.on || S.adm.autoOpen))) {
+  if (S.adm && open) {
+    // Vista explodida: mais de cima (phi ≈ 0,8) e enquadrando a cobertura elevada (+16 m)
+    return {
+      target: new THREE.Vector3(S.center.x, 9, S.center.z),
+      radius: fitDistance(2.4 * S.R + 26, true),
+      phi: 0.62,
+      theta: null,
+    };
+  }
+  const extent = 2.15 * S.R + 18;
   return {
     target: new THREE.Vector3(S.center.x, S.frameH * 0.3, S.center.z),
     radius: fitDistance(extent, true),
@@ -1421,7 +2352,13 @@ function pickAt(clientX, clientY) {
   ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const hits = raycaster.intersectObjects(pickables, false);
-  return hits.length ? byId.get(hits[0].object.userData.sector) : null;
+  for (const h of hits) if (isShown(h.object)) return byId.get(h.object.userData.sector);
+  return null;
+}
+/** Objeto realmente visível (ignora partes ocultas, como a fachada do ADM na vista explodida). */
+function isShown(o) {
+  for (; o; o = o.parent) if (!o.visible) return false;
+  return true;
 }
 
 const tooltip = $('#tooltip');
@@ -1577,6 +2514,7 @@ function renderInfo(S) {
   if (!S) {
     panel.classList.remove('show');
     panel.setAttribute('aria-hidden', 'true');
+    updateInteriorBtn();
     return;
   }
   // Reinicia a animação escalonada dos filhos
@@ -1607,6 +2545,7 @@ function renderInfo(S) {
   panel.classList.add('show');
   panel.setAttribute('aria-hidden', 'false');
   requestAnimationFrame(() => { fill.style.transform = `scaleX(${clamp(S.data.pct, 1.2, 100) / 100})`; });
+  updateInteriorBtn();
 }
 
 /* ---- Cards explicativos ---- */
@@ -1798,18 +2737,31 @@ function setupKeyboard() {
 
 /* ---- Seleção (orquestra 3D + UI + câmera) ---- */
 function updateFlowVisibility() {
-  const show = state.fluxo || (state.selected && FLOW.includes(state.selected.id));
-  tweenProp(flow, 'visible', show ? 1 : 0, dur(0.7), { ease: easeOutCubic });
+  const sel = state.selected ? state.selected.id : null;
+  for (const f of flows) {
+    const show = state.fluxo || (sel && f.ids.includes(sel));
+    tweenProp(f, 'visible', show ? 1 : 0, dur(0.7), { ease: easeOutCubic });
+  }
 }
 
 function select(id) {
   const S = id ? byId.get(id) : null;
   if (S && S === state.selected) {         // reenquadra o setor já selecionado
-    flyTo(Object.assign(sectorFrame(S), { view: viewTarget(true) }));
+    const open = !!(S.adm && S.adm.autoOpen && !S.adm.on);
+    flyTo(Object.assign(sectorFrame(S), {
+      view: viewTarget(true),
+      onDone: open ? () => { if (state.selected === S) setExplode(true); } : undefined,
+    }));
     return;
   }
   state.selected = S;
   document.documentElement.style.setProperty('--accent', S ? S.ui : DEFAULT_ACCENT);
+
+  // O interior do ADM só fica aberto enquanto o ADM está selecionado
+  if (admSector) {
+    admSector.adm.autoOpen = S === admSector;
+    if (S !== admSector) setExplode(false);
+  }
 
   updateVisualTargets();
   updateFlowVisibility();
@@ -1817,7 +2769,12 @@ function select(id) {
   renderInfo(S);
 
   if (S) {
-    flyTo(Object.assign(sectorFrame(S), { view: viewTarget(true), duration: 1.6 }));
+    // No ADM, a explosão começa quando o voo de câmera termina
+    const open = !!S.adm;
+    flyTo(Object.assign(sectorFrame(S, open), {
+      view: viewTarget(true), duration: open ? 1.4 : 1.6,
+      onDone: open ? () => { if (state.selected === S) setExplode(true); } : undefined,
+    }));
     setTimeout(() => { if (state.selected === S) showCards(S); }, dur(0.7) * 1000);
     try { history.replaceState(null, '', `#${S.id}`); } catch (_) { /* ignora */ }
   } else {
@@ -1846,6 +2803,7 @@ function frame(now) {
   lastT = now;
 
   Tweens.step(dt);
+  if (admSector && admSector.adm.dirty) updateADM();
   updateHover();
 
   // Hover (canvas ou menu): leve elevação + pré-visualização do contorno
@@ -1872,8 +2830,19 @@ function frame(now) {
   t.x = clamp(t.x, -110, 110); t.z = clamp(t.z, -90, 90); t.y = clamp(t.y, 0, 40);
 
   controls.update(dt);
+  updatePond(now);
+  updateRoomLabels();
   positionTooltip();
   renderer.render(scene, camera);
+}
+
+/** Brilho sutil da água: textura de ondulações à deriva + leve pulso do emissivo (barato). */
+function updatePond(now) {
+  const S = byId.get('verde');
+  if (!S || !S.pond || reduced()) return;
+  const k = now * 0.001;
+  S.pond.tex.offset.set(k * 0.006, k * 0.004);
+  S.pond.mat.emissiveIntensity = 0.05 + 0.035 * Math.sin(k * 0.9);
 }
 
 function onResize() {
@@ -1886,7 +2855,7 @@ function onResize() {
   }
   applyView();
   camera.updateProjectionMatrix();
-  flow.mats.forEach(f => { if (f.mat.resolution) f.mat.resolution.set(w, h); });
+  flows.forEach(fl => fl.mats.forEach(f => { if (f.mat.resolution) f.mat.resolution.set(w, h); }));
   updateIndicator(false);
 }
 
@@ -1901,6 +2870,8 @@ async function init() {
   await nextFrame();
 
   setupRenderer();
+  setProgress(0.2, 'Logo C3 BIO');
+  await loadLogo();
   setProgress(0.25, 'Iluminação e ambiente');
   await nextFrame();
 
@@ -1917,6 +2888,9 @@ async function init() {
   buildTrucks();
   buildFlow();
   setupInteraction();
+  buildRoomLabels();
+  updateVisualTargets(); // visão geral já começa colorida
+  setupInteriorBtn();
 
   const f = overviewFrame();
   const vt = viewTarget(false);
@@ -1931,8 +2905,16 @@ async function init() {
 
   sectors.forEach(applySector);
   setProgress(0.95, 'Compilando sombras');
+  // Pré-aquece os shaders das partes ocultas do ADM (interior e guias) para não travar na 1ª explosão
+  if (admSector) {
+    const A = admSector.adm;
+    A.interiorGroup.visible = true;
+    A.rooms.forEach(R => { R.group.visible = true; });
+    A.guides.lines.visible = true;
+  }
   try { await renderer.compileAsync(scene, camera); } catch (_) { /* ignora */ }
   renderer.render(scene, camera);
+  if (admSector) updateADM();
   setProgress(1, 'Pronto');
   await new Promise(r => setTimeout(r, 350));
 

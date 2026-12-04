@@ -32,9 +32,29 @@ export const SECTORS = [
     color: "#B9A6D9",
     area: 335,
     pct: 2.0,
-    rect: { x: 46, z: 92, w: 25, d: 13.4 },
+    rect: { x: 46, z: 92, w: 25, d: 21 },
     height: 5,
     kind: "building",
+    // Planta interna (prancha 02). Coordenadas locais em metros:
+    // x 0→25 (oeste→leste), z 0→21 (norte→sul). Bloco norte 20×11, bloco sul 25×10.
+    // Entrada de pedestres pela fachada oeste (recepção), vinda do estacionamento.
+    footprint: [
+      { x: 0, z: 0, w: 20, d: 11 },
+      { x: 0, z: 11, w: 25, d: 10 },
+    ],
+    rooms: [
+      { id: "refeitorio", name: "Refeitório", x: 0, z: 0, w: 10.5, d: 4.8, furniture: "dining" },
+      { id: "vestiario", name: "Vestiário", x: 10.5, z: 0, w: 9.5, d: 7.2, furniture: "lockers" },
+      { id: "eng02", name: "Escritório de Engenharia 02", x: 0, z: 4.8, w: 10.5, d: 6.2, furniture: "office" },
+      { id: "circ", name: "Circulação", x: 10.5, z: 7.2, w: 1.4, d: 3.8, furniture: null },
+      { id: "ambulatorio", name: "Ambulatório", x: 11.9, z: 7.2, w: 8.1, d: 3.8, furniture: "clinic" },
+      { id: "reunioes", name: "Sala de Reuniões", x: 0, z: 14.6, w: 3.4, d: 6.4, furniture: "meeting" },
+      { id: "recepcao", name: "Recepção", x: 0, z: 11, w: 7.5, d: 3.6, furniture: "reception" },
+      { id: "amostras", name: "Recebimento de Amostras", x: 7.5, z: 11, w: 6.5, d: 3.6, furniture: "counter" },
+      { id: "corredor", name: "Circulação", x: 3.4, z: 14.6, w: 10.6, d: 1.2, furniture: null },
+      { id: "eng01", name: "Escritório de Engenharia 01", x: 3.4, z: 15.8, w: 10.6, d: 5.2, furniture: "office" },
+      { id: "lab", name: "Laboratório de CQ", x: 14, z: 11, w: 11, d: 10, furniture: "lab" },
+    ],
     summary:
       "Centro administrativo e de controle de qualidade. Recebe as amostras da planta e garante a especificação do propilenoglicol antes da expedição.",
     facts: [
@@ -54,6 +74,10 @@ export const SECTORS = [
       {
         title: "Apoio ao pessoal",
         text: "Recepção, sala de reuniões, dois escritórios de engenharia, refeitório, vestiário e ambulatório — dimensionados conforme a NR-17.",
+      },
+      {
+        title: "Por dentro do prédio",
+        text: "A cobertura se abre para mostrar a planta interna: o bloco norte reúne as áreas de apoio e o bloco sul concentra recepção, escritórios e o laboratório.",
       },
     ],
   },

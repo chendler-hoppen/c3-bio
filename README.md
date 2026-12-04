@@ -6,7 +6,10 @@ Site estático (HTML + CSS + JavaScript), feito com [three.js](https://threejs.o
 
 - Visual "clay" branco; só as áreas verdes têm cor em repouso.
 - Clique em um setor (ou use o menu lateral) para ver cor, textura, contorno, informações e cards explicativos.
-- Modo **Fluxo** mostra o caminho glicerol → processos → estoque.
+- Modo **Fluxo** mostra o caminho glicerol → processos → estoque e, em ciano, a adutora de **H₂ → reator** (também aparece ao selecionar H₂ ou Processos).
+- **Logo C3 BIO** (`logo.png`) na fachada oeste e na cobertura do prédio ADM e nas laterais dos caminhões; fica translúcida quando outro setor está selecionado.
+- **ADM · vista interior explodida**: ao selecionar o setor (ou pelo botão *Ver interior* no painel) a cobertura sobe 16 m, a fachada some e a planta interna é revelada (paredes de corte, mobiliário, rótulos dos ambientes).
+- Estacionamento com ~70% das vagas ocupadas, lagoa na Área Verde 02 e ponte de tubulação de H₂ entre os setores H₂ e Processos.
 - Atalhos: `↑`/`↓` navegam no menu, `Enter` seleciona, `Esc` volta à visão geral.
 
 ## Arquivos
@@ -15,6 +18,7 @@ Site estático (HTML + CSS + JavaScript), feito com [three.js](https://threejs.o
 - `style.css` · interface (vidro/"liquid glass")
 - `main.js` · cena 3D, câmera, interação e UI (módulo ES)
 - `data.js` · dados do projeto, setores e fluxo
+- `logo.png` · logo C3 BIO (PNG transparente) — **precisa ser enviado junto** ao repositório; sem ele a maquete funciona, mas sem os decalques
 
 ## Rodar localmente
 

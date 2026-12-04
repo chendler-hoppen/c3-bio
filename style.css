@@ -488,3 +488,49 @@ body.ui-in .hint { transition-delay: .5s; }
   .ring { animation: none; }
   .pg.active i { animation: none; transform: scaleX(1); }
 }
+
+
+/* ---------- ADM: botão "Ver interior" e rótulos dos ambientes ---------- */
+.interior-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  margin-top: 18px; height: 36px; padding: 0 15px 0 11px;
+  border-radius: 999px; cursor: pointer;
+  font-size: 12.5px; font-weight: 500; letter-spacing: -.005em;
+  color: var(--ink);
+  background: rgba(255, 255, 255, .6);
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  backdrop-filter: blur(16px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, .85);
+  box-shadow: 0 2px 10px rgba(20, 30, 50, .08), inset 0 1px 0 rgba(255, 255, 255, .8);
+  transition: background .25s var(--ease), box-shadow .25s var(--ease);
+}
+.interior-btn[hidden] { display: none; }
+.interior-btn:hover { background: rgba(255, 255, 255, .88); }
+.interior-btn[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, .72)); }
+.interior-btn svg { width: 16px; height: 16px; fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+.room-labels { position: fixed; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+.room-pill {
+  position: absolute; left: 0; top: 0;
+  padding: 3px 9px;
+  font-size: 11px; font-weight: 500; letter-spacing: -.005em; line-height: 1.35;
+  white-space: nowrap;
+  color: var(--ink);
+  background: rgba(255, 255, 255, .62);
+  -webkit-backdrop-filter: blur(10px) saturate(170%);
+  backdrop-filter: blur(10px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .85);
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(20, 30, 50, .1), inset 0 1px 0 rgba(255, 255, 255, .8);
+  opacity: 0; pointer-events: none;
+  transition: opacity .25s var(--ease), background .2s var(--ease), box-shadow .2s var(--ease);
+  will-change: transform;
+}
+.room-labels.on .room-pill {
+  opacity: 1; pointer-events: auto;
+  transition-delay: calc(var(--i, 0) * 60ms), 0s, 0s;      /* surgem escalonados após a explosão */
+}
+.room-pill.hot { background: #fff; box-shadow: 0 0 0 1.5px var(--accent), 0 4px 14px rgba(20, 30, 50, .16); }
+@media (prefers-reduced-motion: reduce) {
+  .room-pill, .room-labels.on .room-pill { transition-duration: .01s; transition-delay: 0s; }
+}
